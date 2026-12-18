@@ -37,6 +37,7 @@ export interface GroupPolicy {
   modelRoute?: ModelRoute | null;
   systemPromptOverride?: string;
   smartChimeCooldownSec?: number | null;
+  peerBotIds?: string[];
   voice?: GroupVoiceConfig;
   memoryScope?: 'group' | 'group_and_public';
   pokeAndMedia?: boolean;

@@ -3313,6 +3313,157 @@ test('Windows channel final replies without progress tags seek the accepted time
   assert.equal(restarted.node('send').length,0);
 });
 
+test('peer bot pause covers repeated mentions, quotes and pokes without silencing humans or other groups',async()=>{
+  const {a,b,data,enter}=await nativeMemoryFixture({pokeAndMedia:true,groupPolicies:{
+    '1101':{mode:'smart',peerBotIds:['1401']},'1102':{mode:'mention'}}});
+  const first=await enter('第一回合',a,{senderName:'同名'});
+  assert.match(first.turn.context,/这位发言人也是群机器人/u);
+  const ping=(d,extra)=>d.inbound({groupId:a,roomKey:'group:'+a,senderId:'1401',senderName:'新群名片',...extra});
+  ping(data,{at:true,text:'排队的点名'});
+  await data.notify('inbox');
+  data.finish('run-1','{"bubbles":["接住了"]}');
+  const pauses=d=>d.traces.filter(x=>x.stage==='cooldown'&&x.summary.includes('机器人')).length;
+  await eventually(()=>pauses(data)===1);
+  const restarted=await fixture(data.kv,{}, {...mockRuntime,selfId:'1301'},data.persisted);
+  ping(restarted,{at:true,messageId:'88001'});
+  await restarted.notify('inbox');
+  await eventually(()=>pauses(restarted)===1);
+  assert.equal(restarted.host('tasks.send').length,0);
+  for(const extra of [{replyToSelf:true},{poke:true},{text:'随口聊聊'},{at:true,images:[{id:'safe'}]}])ping(data,extra);
+  await data.notify('inbox');
+  await eventually(()=>pauses(data)===5);
+  assert.equal(data.host('tasks.send').length,1);
+  assert.equal(data.node('send').length,1);
+  const human=await enter('我也想聊',a,{senderName:'同名',senderId:'1402',peerBot:true});
+  assert.doesNotMatch(human.turn.context,/这位发言人也是群机器人/u);
+  data.finish('run-2','{"bubbles":["你好"]}');
+  await eventually(()=>data.node('send').length===2);
+  const other=await enter('另一个群',b);
+  assert.doesNotMatch(other.turn.context,/这位发言人也是群机器人/u);
+  data.finish('run-3','NO_REPLY');
+  data.advance(299999);
+  ping(data,{at:true});
+  await data.notify('inbox');
+  await eventually(()=>pauses(data)===6);
+  data.advance(1);
+  assert.equal((await enter('下一回合')).number,4);
+});
+
+test('peer bot pause starts only after delivery and never sends a reciprocal poke',async()=>{
+  const {data,enter,a,quiet}=await nativeMemoryFixture({pokeAndMedia:true,groupPolicies:{
+    '1101':{mode:'mention',peerBotIds:['1401']}}});
+  await enter('戳一戳',a,{poke:true});
+  data.finish('run-1','{"reaction":"poke"}');
+  await eventually(()=>data.traces.some(x=>x.message==='主动沉默'));
+  assert.equal(data.node('react').length,0);
+  await enter('下一个话题');
+  await quiet(2);
+  assert.equal((await enter('有新问题了')).number,3);
+});
+
+test('peer bot ids are validated, deduplicated and isolated in mixed batches',async()=>{
+  const {data,a}=await nativeMemoryFixture();
+  const current=await data.value('get_state');
+  const apply=peerBotIds=>data.ui('import_config',{expectedConfigVersion:current.configVersion,
+    raw:{groupPolicies:{[a]:{peerBotIds}}}});
+  for(const value of ['1401',['昵称'],['1234',1401]])assert.equal((await apply(value)).ok,false);
+  const imported=await apply(['1401','1401']);
+  assert.equal(imported.ok,true);
+  assert.deepEqual(imported.data.state.config.groupPolicies[a].peerBotIds,['1401']);
+  const {batch}=require('../lib/inbound.cjs');
+  const base={scope:{},groupId:a};
+  const peer={...base,senderId:'1401',peerBot:true},human={...base,senderId:'1402'};
+  for(const queue of [[peer,human],[human,peer]]) {
+    assert.equal(batch(queue).rows.length,1);
+    assert.equal(queue.length,1);
+  }
+});
+
+async function deferredChime(peerBotIds=[]){
+  const {data,a,enter}=await nativeMemoryFixture({life:lifeOnly({enabled:false}),smartChimeBatchWindowMs:100,
+    groupPolicies:{'1101':{mode:'smart',smartChimeCooldownSec:180,peerBotIds},'1102':{mode:'smart',smartChimeCooldownSec:90}}});
+  let sequence=700;
+  const ambient=async (target,text,groupId=a)=>{
+    target.inbound({groupId,roomKey:'group:'+groupId,messageId:String(++sequence),senderId:'1401',text});
+    await target.notify('inbox');
+    await eventually(()=>target.timers.some(timer=>timer.time===target.now+100));
+    target.advance(100);
+  };
+  data.models.push({reply:true,index:0,confidence:1});
+  await ambient(data,'今晚有什么新游戏');
+  const first=await eventually(()=>data.runs.get('run-1'));
+  Object.assign(first,{acceptedAt:data.now-100,completedAt:data.now});
+  const read=data.cindy.tasks.readMessages;
+  let visible=false;
+  data.cindy.tasks.readMessages=async request=>{
+    if(request.progressForRun==='run-1'||!request.progressForRun){
+      return {items:visible?[{id:'out-run-1',runId:'run-1',createdAt:first.completedAt,
+        role:'assistant',text:'{"bubbles":["找回的主动回复"]}'}]:[]};
+    }
+    return read(request);
+  };
+  data.finish('run-1','');
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='fetch'&&row.status==='empty'));
+  await eventually(()=>data.timers.some(timer=>timer.time===data.now+600));
+  data.advance(3300);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='recovery'&&row.status==='pending'));
+  return {data,ambient,enter,reveal:()=>{visible=true;data.advance(600);}};
+}
+
+test('peer bot mentions cannot race a pending or recovered smart response',async()=>{
+  const {data,reveal}=await deferredChime(['1401']);
+  const ping=async id=>{
+    data.inbound({groupId:'1101',roomKey:'group:1101',senderId:'1401',at:true,messageId:id});
+    await data.notify('inbox');
+  };
+  await ping('951');
+  await eventually(()=>data.traces.some(x=>x.stage==='cooldown'&&x.summary.includes('正在取回')));
+  reveal();
+  await eventually(()=>data.traces.some(x=>x.message==='已按原运行找回，QQ 已接受回复'));
+  data.advance(185000);
+  await ping('952');
+  await eventually(()=>data.traces.some(x=>x.stage==='cooldown'&&x.summary.includes('暂停互回')));
+  assert.equal(data.host('tasks.send').length,1);
+  assert.equal(data.node('send').length,1);
+});
+
+test('a recovered group send starts the full cooldown, including across reload, without muting other groups',async()=>{
+  const {data,ambient,reveal}=await deferredChime();
+  await ambient(data,'补读期间的新话题');
+  await eventually(()=>data.traces.some(x=>x.stage==='cooldown'));
+  reveal();
+  await eventually(()=>data.traces.some(x=>x.message==='已按原运行找回，QQ 已接受回复'));
+  assert.equal(data.node('send').length,1);
+  const restarted=await fixture(data.kv,{}, {...mockRuntime,selfId:'1301'},data.persisted);
+  await ambient(restarted,'重新加载后的新消息');
+  await eventually(()=>restarted.traces.some(x=>x.stage==='cooldown'));
+  assert.equal(restarted.modelCalls.length,0);
+  data.advance(23000);
+  await ambient(data,'二十三秒后又有人发言');
+  await eventually(()=>data.traces.filter(x=>x.stage==='cooldown').length===2);
+  assert.equal(data.modelCalls.length,1);
+  data.models.push({reply:false,index:0,confidence:1});
+  await ambient(data,'另一个群的话题','1102');
+  await eventually(()=>data.modelCalls.length===2);
+  data.advance(156699);
+  await ambient(data,'还差一毫秒');
+  await eventually(()=>data.traces.filter(x=>x.stage==='cooldown').length===3);
+  data.models.push({reply:false,index:0,confidence:1});
+  await ambient(data,'三分钟以后');
+  await eventually(()=>data.modelCalls.length===3);
+  assert.equal(data.node('send').length,1);
+});
+
+test('a newer mention takes priority over a late chime waiting for recovery',async()=>{
+  const {data,enter,reveal}=await deferredChime();
+  const newer=await enter('直接点名的问题');
+  data.finish('run-2','{"bubbles":["回答新问题"]}');
+  await eventually(()=>data.traces.some(row=>row.summary==='QQ 已接受回复'));
+  reveal();
+  await eventually(()=>data.traces.some(x=>x.stage==='cooldown'));
+  assert.deepEqual(data.node('send').map(row=>row.replyToMessageId),[newer.event.messageId]);
+});
+
 test('completed missing output releases the room, then recovers only its exact original after pagination',async()=>{
   const {data,a,enter}=await nativeMemoryFixture({life:lifeOnly({enabled:false}),globalPersona:'只用于公开回复的合成语气'});
   data.taskCaps={runProgress:true};await data.value('native.refresh');

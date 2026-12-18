@@ -97,6 +97,7 @@ function validateLedger(value) {
     expect(qqString(account) && token(binding) && room(roomKey) && token(run) && token(output) &&
       Number.isInteger(index) && index >= 0 && index < 16 && record(row) && ['unknown','accepted','handled'].includes(row.state) && millis(row.at));
     expect(row.messageIds===undefined || Array.isArray(row.messageIds) && row.messageIds.every(id=>token(id)));
+    if(row.peerBotId!==undefined)expect(run==='inbound' && roomKey.startsWith('group:') && qqString(row.peerBotId));
     const related=row.relatedSourceIds;
     if(related!==undefined)expect(run==='inbound' && roomKey.startsWith('group:') && Array.isArray(related) && related.length>0 && related.length<maxInboxRows &&
       new Set(related).size===related.length && related.every(id=>token(id)&&id!==output));
