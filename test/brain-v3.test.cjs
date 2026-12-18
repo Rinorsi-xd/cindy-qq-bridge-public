@@ -3366,6 +3366,33 @@ test('completed missing output releases the room, then recovers only its exact o
   assert.equal(restarted.node('send').length,0);
 });
 
+test('late final page at the old 22 second cutoff delivers exactly one reply to the original mention',async()=>{
+  const {data,enter}=await nativeMemoryFixture();
+  const original=await enter('本轮点名');
+  const run=data.runs.get('run-1');
+  Object.assign(run,{acceptedAt:data.now-100,completedAt:data.now});
+  let recoveryStarted;
+  data.cindy.tasks.readMessages=async request=>{
+    if(request.progressForRun)return {items:[]};
+    const page=Number(request.after||0)+1;
+    if(!recoveryStarted&&page>1)return {items:[]};
+    if(page<25)return {items:[],nextCursor:String(page)};
+    data.now=recoveryStarted+22000;
+    return {items:[{id:'other',role:'assistant',text:'另一轮的回复'},
+      {id:'out-run-1',runId:'run-1',createdAt:run.completedAt,role:'assistant',text:'{"bubbles":["确认收到"]}'}]};
+  };
+  data.finish('run-1','');
+  await eventually(()=>data.timers.some(timer=>timer.time===data.now+600));
+  data.advance(3300);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='recovery'&&row.status==='pending'));
+  recoveryStarted=data.now;
+  data.advance(600);
+  await eventually(()=>data.node('diagnostics/record').some(row=>row.stage==='ack'&&row.status==='accepted'));
+  assert.deepEqual(data.node('send').map(p=>[p.groupId,p.replyToMessageId,p.text]),
+    [[original.event.groupId,original.event.messageId,'确认收到']]);
+  assert.equal(data.host('tasks.send').length,1);
+});
+
 test('a failed native run and its late output stay unreplayed across concurrent wakes and a restart',async()=>{
   const groupId='1101',runtime={...mockRuntime,selfId:'1301'};
   const cfg=v3({groupPolicies:{[groupId]:{mode:'mention'}},life:lifeOnly({enabled:false})});

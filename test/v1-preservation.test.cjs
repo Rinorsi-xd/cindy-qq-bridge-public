@@ -101,6 +101,45 @@ test('fallback rejects wrong role and never applies to owner DM',async()=>{
   const host=hostFor(async q=>{assert.equal(q.progressForRun,'r');return ++count<5?{items:[]}:{items:[{id:'o',role:'assistant',text:'ok'}]};});
   await host.refresh({});assert.equal(await host.ask(host.pin(dm),dm,{},{}),'ok');
 });
+test('late final group output gets a separate verification window without bypassing the scope cap',async t=>{
+  for(const mode of ['near cutoff','changed run','expired'])await t.test(mode,async()=>{
+    let clock=10000,found=false,finalChecks=0;
+    const receipt={runId:'r',taskId:'t',status:'completed',inputMessageId:'in',outputMessageId:'o',
+      acceptedAt:9000,completedAt:9500};
+    const host=hostFor(async request=>{
+      if(request.progressForRun)return {items:[]};
+      assert.equal(request.after,'page-25');
+      found=true;
+      clock=mode==='expired'?69450:32000;
+      return {items:[{id:'o',role:'assistant',createdAt:9450,text:'只发这一轮'}]};
+    },'o',{now:()=>clock,tasks:{
+      listLanes:async()=>[{botId:'bot',routeKey:'qq:group:'+e.groupId,sessionId:'t'}],
+      getRun:async()=>found&&mode==='changed run'?{...receipt,outputMessageId:'changed'}:receipt}});
+    await host.refresh({});
+    const pin={...host.pin(e),runId:'r',taskId:'t',outputId:'o',lane:{routeKey:'qq:group:'+e.groupId,botId:'bot'}};
+    const timing={receipt,readAttempts:30,readSearch:{progress:{pages:4,cursors:new Set()},
+      history:{pages:24,after:'page-25',cursors:new Set()}}};
+    const recovery=host.recoverPending(pin,timing,async()=>{if(found){finalChecks++;clock+=180;}await host.guard(pin);});
+    if(mode==='near cutoff')assert.equal(await recovery,'只发这一轮');
+    else await assert.rejects(recovery,{code:mode==='expired'?'IM_SCOPE_EXPIRED':'IM_RUN_CHANGED'});
+    assert.equal(finalChecks,1);
+  });
+});
+
+test('foreground history can verify a result found at the read deadline',async()=>{
+  let clock=10000;
+  const run={runId:'r',taskId:'t',status:'completed',acceptedAt:9000,completedAt:9500,outputMessageId:'o'};
+  const host=hostFor(async request=>{
+    assert.equal(request.lane.routeKey,'qq:group:'+e.groupId);
+    assert.equal(JSON.parse(request.after).createdAt,run.acceptedAt);
+    clock=13200;
+    return {items:[{id:'o',role:'assistant',createdAt:9450,text:'本轮'}]};
+  },'o',{now:()=>clock,tasks:{capabilities:async()=>({companionImLanes:true,messageRelay:true,runProgress:true}),
+    getRun:async()=>run}});
+  await host.refresh({});
+  assert.equal(await host.ask(host.pin(e),e,{},{deferOutput:true}),'本轮');
+});
+
 test('receipt recovery reaches page 49, retains a slow cursor and retries a complete history scan',async t=>{
   for(const [target,slow,again] of [[49,false,false],[5,true,false],[1,false,true]])await t.test(String([target,slow,again]),async()=>{
     let clock=2000,scans=0,sends=0;const pages=[];
