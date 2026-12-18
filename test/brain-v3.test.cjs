@@ -2318,6 +2318,12 @@ test('group output boundary suppresses malformed and embedded internal JSON, the
   await eventually(()=>data.node('send').length===2);
   assert.deepEqual(data.node('send').map(({groupId,replyToMessageId,text,stickerId})=>[groupId,replyToMessageId,text,stickerId]),
     [[groupId,event.messageId,'域名解析失败，请先检查 DNS 设置',undefined],[groupId,undefined,undefined,'cat']]);
+  const mixed=await turn(JSON.stringify({bubbles:['开局了 [face:14]']}));
+  await eventually(()=>data.node('send').length===3);
+  const sent=data.node('send')[2];
+  assert.equal(sent.groupId,groupId);
+  assert.equal(sent.replyToMessageId,mixed.messageId);
+  assert.deepEqual(JSON.parse(JSON.stringify(sent.spans)),[{text:'开局了'},{faceId:'14'}]);
 });
 
 test('visible memory edits reject instruction injection while keeping group and private records scoped',async()=>{

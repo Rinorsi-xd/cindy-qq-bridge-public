@@ -7,6 +7,26 @@ const {createResearch}=require('../lib/companion-research.cjs');
 const {privateLookup}=require('../lib/tickets.cjs');
 const {parse,publicText}=require('../lib/outbound.cjs');
 
+test('inline QQ faces use the same validated spans as structured bubbles',()=>{
+  const bubble=s=>parse(JSON.stringify({bubbles:[s]}),[],1,false,['14'],['277']).parts;
+  assert.deepEqual(bubble('开局了 [face:14]'),[{spans:[{text:'开局了'},{faceId:'14'}]}]);
+  assert.deepEqual(bubble('[face:14]开局[superface:277]啦'),bubble([
+    {faceId:'14'},{text:'开局'},{superFaceId:'277'},{text:'啦'}
+  ]));
+  assert.deepEqual(bubble(' [face:14] '),[{faceId:'14'}]);
+  assert.deepEqual(bubble('[face:14] [face:14]'),[{spans:[{faceId:'14'},{faceId:'14'}]}]);
+  assert.equal(bubble('[face:14]'.repeat(12))[0].spans.length,12);
+  for(const invalid of [
+    '哦 [face:277]','哦 [superface:14]','哦 [face:014]','哦 [face:14] [face:99]',
+    '哦 [face:14][sticker:cat]','[face:14] [FACE:14]','[face:14] [face:xx]',
+    '[face:14]'.repeat(13),'哦'.repeat(1001)+'[face:14]','token=secret [face:14]',
+    '127.0.[face:14]0.1','[CQ:at,qq=all] [face:14]','NO_REPLY [face:14]',
+    '[face:14]{"bubbles":["内部"]}','```json [face:14]'
+  ])assert.throws(()=>bubble(invalid),invalid);
+  assert.throws(()=>parse(JSON.stringify({bubbles:['开局 [face:14]']}),[],1,false,[]));
+  assert.throws(()=>parse(JSON.stringify({bubbles:['开局 [face:14]'],voice:true}),[],1,false,['14']));
+});
+
 test('super faces stay explicit and cannot be supplied by an unverified model output',()=>{
   const raw=JSON.stringify({bubbles:[[{text:'看这边'},{superFaceId:'277'}],'[superface:277]']});
   assert.throws(()=>parse(raw,[],3,false,['14','277']),/表情/u);
