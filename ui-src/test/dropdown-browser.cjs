@@ -213,6 +213,8 @@ async function run() {
       snapshot.config.emotionDecisionModel = {model:'test-model-a',providerId:providerA};
       snapshot.tickets=[{id:'sample-image-ticket',status:'review_pending',summary:'模拟图片待验收',groupName:'合成测试群',
         imageReview:{id:'sample-image-batch',count:2,expiresAt:Date.now()+120000}}];
+      snapshot.stickerVision=theme==='dark'?{status:'running',count:2}:
+        {status:'retry',reason:'视觉模型额度不足，请更换表情视觉模型或补充额度',retryAt:Date.now()+60000};
       snapshot.groups=[{groupId:'1101',groupName:'合成测试群',policy:{mode:'mention'}}];
       snapshot.companion = {
         revision: 1,
@@ -261,6 +263,10 @@ async function run() {
       assert.ok(!actions.some(row=>row.action==='diary.list'));
       await click('关闭公告');
       assert.ok(await evaluate("document.activeElement.innerText==='更新公告'"));
+      await click('表情库');
+      const visionLabel=theme==='dark'?'正在识别 2 张':'视觉模型额度不足';
+      await until(()=>evaluate("document.querySelector('main [role=status]')?.textContent.includes("+JSON.stringify(visionLabel)+")"),'sticker processing status');
+      assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth+1"));
       await click('工作台');
       await until(()=>evaluate("document.querySelector('main')?.innerText.includes('伙伴工作台')"),'workbench');
       assert.ok(await evaluate("!document.querySelector('main').innerText.includes('能力状态')"));

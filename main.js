@@ -1418,6 +1418,7 @@ async function startBridge(cindy){
     };
     return {revision:++revision,configVersion:state.configVersion,config:c,runtime,nativeBindings:bindings,lanes:views,groups,tickets:records,
       pendingApprovals:records.filter(t=>t.status==='pending_review').map(t=>({...t,roomKey:'group:'+t.groupId})),
+      stickerVision:vision?.snapshot(),
       stickerStats:data.stickerStats,metrics:stats.snapshot(),companion:{revision,capabilities:qqCapabilities,integrations:integration.capabilities(),routes:{...routes},emotionClassification:emotionReport?.epoch===epoch&&emotionReport.selfId===raw.selfId&&emotionModels.same(emotionReport.selected,c.emotionDecisionModel)?emotionReport.value:null,nextPulseAt:ledger.life.next??null,lastReviewDay:ledger.life.reviewDate??null},life:{feedUrls:feedUrls.map(maintenanceModule.feedUrl).filter(Boolean),nextForageAt:schedule.nextForageAt,lastForageOutcome:schedule.lastForageOutcome,...life.summary(),affect:{...affect,mood:affect.valence??0},innerMonologue:affect.innerMonologue||'',
         arcs:history.arcs||[],diaries:history.diaries||[],organization:c.life.enabled&&c.life.reflectionEnabled?organizer.snapshot():{state:'disabled'},
         recentPublicEvents:events.items.filter(x=>['group','public'].includes(x.visibility)).map(x=>({id:x.id,groupId:x.sourceGroupId,summary:x.content,at:x.updatedAt}))}};

@@ -130,6 +130,8 @@ function StickerThumb({ item }: { item: StickerItem }) {
 }
 
 export function StickersView({ snap, onRefresh, onToast }: StickersViewProps) {
+  const vision=snap.stickerVision;
+  const route=snap.config.stickerVisionModelRoute?.model || '插件默认模型';
   const [filter, setFilter] = useState<StickerFilter>('all');
   const [query, setQuery] = useState('');
   const [items, setItems] = useState<StickerItem[]>([]);
@@ -244,7 +246,7 @@ export function StickersView({ snap, onRefresh, onToast }: StickersViewProps) {
               className="mac-input !pl-8 !py-1.5 !text-[12.5px] !rounded-[11px]"
             />
           </div>
-          <MacButton variant="secondary" size="sm" onClick={() => void loadStickers()}>
+          <MacButton variant="secondary" size="sm" onClick={() => { void onRefresh(); void loadStickers(); }}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </MacButton>
@@ -255,6 +257,20 @@ export function StickersView({ snap, onRefresh, onToast }: StickersViewProps) {
         title="统一表情库"
         subtitle="所有表情统一存放在插件专属目录的 stickers/ 中，打好语义标签后跨群通用，不再按对话隔离"
       />
+
+      {vision && <div className="mac-card px-4 py-3 flex flex-col gap-1 text-[12px] break-words" role="status">
+        <div className="flex flex-wrap justify-between items-center gap-2">
+          <span className="font-semibold">自动打标 · {route}</span>
+          <Pill tone={vision.status==='disabled'?'neutral':!snap.stickerStats.pending?'green':vision.status==='retry'?'amber':'blue'}>
+            {vision.status==='disabled'?'已关闭':!snap.stickerStats.pending?'已全部打标':
+              vision.status==='running'?'正在识别 '+vision.count+' 张':vision.status==='retry'?'等待重试':'等待处理'}
+          </Pill>
+        </div>
+        {vision.status==='retry'&&snap.stickerStats.pending>0&&<div className="text-[var(--c-ink-2)]">
+          {vision.reason}{vision.retryAt && vision.retryAt>Date.now() ?
+            ' · 下次检查 '+new Date(vision.retryAt).toLocaleTimeString('zh-CN',{hour12:false}) : ''}
+        </div>}
+      </div>}
 
       {items.length === 0 ? (
         <div className="mac-card">

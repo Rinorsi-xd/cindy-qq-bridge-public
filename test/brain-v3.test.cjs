@@ -1864,6 +1864,48 @@ test('sticker vision never falls back to sidebar tasks and reuses a request key 
   assert.equal(requests[0].requestKey,requests[1].requestKey);
 });
 
+test('changing the sticker route clears failed-provider backoff and retries the same pending images securely',async()=>{
+  const data=await visionFixture();
+  const cat=data.image('cat'),dog=data.image('dog');
+  await data.visionTick();
+  Object.assign(data.runs.get('run-1'),{status:'failed',error:{message:'429: budget_exceeded private-marker'}});
+  await data.visionTick();
+  const failed=await data.value('get_state');
+  assert.equal(failed.stickerVision.status,'retry');
+  assert.match(failed.stickerVision.reason,/额度不足/u);
+  assert.doesNotMatch(JSON.stringify(failed.stickerVision),/private-marker/);
+  assert.equal(failed.stickerVision.retryAt,data.now+60000);
+  await data.visionTick(10000);
+  assert.equal(data.host('tasks.send').length,1);
+  const replacement={...modelRoute,providerId:'replacement',model:'image-model'};
+  await data.value('patch_config',{expectedConfigVersion:failed.configVersion,patch:{stickerVisionModelRoute:replacement}});
+  await data.visionTick();
+  await eventually(()=>data.host('tasks.send').length===2);
+  assert.deepEqual(data.host('tasks.create')[1].route,replacement);
+  assert.equal(data.host('tasks.send')[1].taskId,'task-2');
+  assert.equal((await data.value('get_state')).stickerVision.count,2);
+  await data.visionFinish(2,[data.label(cat.id),data.label(dog.id)]);
+  await eventually(()=>[cat,dog].every(x=>x.status==='tagged'));
+  assert.equal((await data.value('get_state')).stickerVision.reason,undefined);
+  assert.equal(data.node('send').length,0);
+});
+
+test('late visual output cannot label an image after the provider changes',async()=>{
+  const data=await visionFixture();
+  const cat=data.image('cat');
+  await data.visionTick();
+  const {configVersion}=await data.value('get_state');
+  await data.value('patch_config',{expectedConfigVersion:configVersion,patch:{stickerVisionModelRoute:{...modelRoute,model:'next-vision'}}});
+  data.finish('run-1',JSON.stringify([data.label(cat.id)]));
+  await data.visionTick();
+  await eventually(()=>data.host('tasks.send').length===2);
+  assert.equal(cat.status,'pending');
+  assert.equal(data.node('stickers/update').length,0);
+  await data.visionFinish(2,[data.label(cat.id)]);
+  await eventually(()=>cat.status==='tagged');
+  assert.equal(data.node('stickers/update').length,1);
+});
+
 test('sticker vision backs off failed rounds and revisits failed batches in one background task', async () => {
   const data=await visionFixture();
   for(const id of ['cat','note','dog','bird','fish','fox']) data.image(id);

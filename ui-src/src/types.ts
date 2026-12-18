@@ -470,6 +470,7 @@ export interface AppSnapshot {
   groups: GroupInfo[];
   tickets: TicketItem[];
   pendingApprovals: ApprovalItem[];
+  stickerVision?: {status:'disabled'|'queued'|'running'|'retry';count?:number;reason?:string;retryAt?:number};
   stickerStats: StickerStats;
   life?: LifeSnapshot;
   companion?: CompanionSnapshot;
