@@ -5,6 +5,26 @@ const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
 const {randomUUID}=require('node:crypto');
 const {createTurnDiagnostics}=require('../node/turn-diagnostics.cjs');
 
+test('legacy judgment pairs collapse before paging without losing the timeout or the route',t=>{
+  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'qq-old-judgment-'));
+  const log=createTurnDiagnostics(dir);
+  t.after(()=>{log.close();fs.rmSync(dir,{recursive:true,force:true});});
+  const turn=randomUUID(),scope={selfId:'2301',bindingId:'sample-binding',botId:'sample-buddy',roomKey:'group:2319'};
+  const outside={...scope,roomKey:'group:2320'};
+  const row={scope,turn,stage:'judgment'};
+  log.record({...row,status:'timeout',route:{purpose:'judge',actual:{model:'deepseek-flash'}}});
+  log.record({...row,status:'degraded',reason:'TIMEOUT',elapsed:754});
+  log.record({...row,scope:outside,status:'error',reason:'NO_CANDIDATE'});
+  const list=log.list({scopes:[scope],limit:1});
+  assert.equal(list.nextCursor,null);
+  assert.equal(list.incidents.length,1);
+  assert.equal(list.incidents[0].reason,'TIMEOUT');
+  assert.equal(list.items[0].elapsed,754);
+  assert.equal(list.items[0].route.actual.model,'deepseek-flash');
+  assert.equal(log.list({scopes:[scope,outside]}).items.length,2);
+  assert.equal(log.list({scopes:[scope],onlyRoutes:true,problem:'timeout'}).items.length,1);
+});
+
 test('diagnostics persist only approved fields, isolate scopes and count unique turns',t=>{
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'qq-diagnostics-'));
   t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));

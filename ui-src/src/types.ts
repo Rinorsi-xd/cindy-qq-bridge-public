@@ -356,6 +356,8 @@ export interface LatencyMetrics {
 }
 
 export interface TraceItem {
+  budgetMs?: number;
+  route?: {purpose?:string;actual?:{model?:string|null;providerId?:string|null}};
   turn?: string;
   status?: string;
   decisionEvidence?: {purpose:string;verdict:string|null;adopted:'used'|'blocked'|'fallback';

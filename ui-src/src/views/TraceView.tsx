@@ -16,6 +16,16 @@ type Dashboard = {items:TraceItem[];incidents?:{reason:string;count:number;lastA
 const stageNames:Record<string,string>={received:'接收',queue:'排队',judgment:'判断',context:'构造上下文',generation:'生成',
   ledger:'账本保存',reserve:'预留防重记录',submit:'提交正式回复',fetch:'读取正文',recovery:'补读',delivery:'回发',ack:'QQ 回执',turn:'本轮结果',runtime:'后台'};
 const clues:Record<string,string>={
+  'judgment:error':'旧版判断调用失败，未记录具体原因',
+  'judgment:timeout':'旧版判断超时',
+  'judgment:invalid':'判断结果缺少有效字段',
+  NO_CANDIDATE:'快问快答没有可用模型，请检查插件的模型和账号连接。',
+  BAD_MODEL_OUTPUT:'判断模型返回的内容缺少有效的回复决定。',
+  RATE_LIMITED:'快问快答调用过于频繁，本轮没有重复请求。',
+  INVALID_PARAMS:'判断请求未通过宿主参数检查。',
+  CANCELLED:'本次判断已取消。',
+  JUDGE_BUSY:'判断服务繁忙，本轮不主动插话。',
+  JUDGE_FAILED:'快问快答调用失败，宿主没有提供更具体的错误。',
   IM_OUTPUT_UNAVAILABLE:'运行已完成，原输出仍未可读。可在 Cindy 查看对应会话。',
   IM_OUTPUT_MISSING:'宿主未给出输出编号。检查 Cindy 的运行结果。',
   IM_OUTPUT_INVALID:'输出身份、时间或格式校验未通过。',
@@ -108,7 +118,12 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
               {' · '}{row.decisionEvidence.receipt?.model??'无型号回执'}</p>
           </div>}
           {row.reason&&<p className="text-[12px] text-[var(--c-ink-2)] break-words">{row.error?
-            <><code>{row.reason}</code> · {row.error.message}</>:clues[row.reason]??row.reason}</p>}
+            <><code>{row.reason}</code> · {row.error.message}</>:row.stage==='judgment'&&row.reason==='TIMEOUT'?
+              (row.status==='degraded'?'判断超时，仍会尝试回复定向消息。':'判断超时，本轮跳过主动接话。'):
+              clues[row.reason]??row.reason}</p>}
+          {row.stage==='judgment'&&row.route?.actual?.model&&<span className="text-[12px] break-all text-[var(--c-ink-2)]">
+            判断模型 · {row.route.actual.model}
+          </span>}
           {row.error&&<div className="text-[12px] break-words">
             {row.error.requestBytes!=null&&<p>整笔请求 {row.error.requestBytes.toLocaleString()} 字节
               {row.error.requestLimit==null?'':` · 单次上限 ${row.error.requestLimit.toLocaleString()} 字节`}</p>}
@@ -117,13 +132,14 @@ export function TraceView({snap}: {snap:AppSnapshot}) {
           </div>}
           <div className="text-[12px] flex flex-wrap items-center gap-2">
             {row.elapsed!=null&&<span>{row.elapsed} ms</span>}
+            {row.stage==='judgment'&&row.budgetMs!=null&&<span>等待上限 {row.budgetMs/1000} 秒</span>}
             {row.attempts!=null&&row.attempts>0&&<span>第 {row.attempts} 次读取</span>}
             {row.pages!=null&&row.pages>0&&<span>{row.pages} 页</span>}
             {row.persona&&<span className="break-all">全局人设 {row.persona.configured?'已配置':'默认'} · {row.persona.length} 字符
               {row.persona.version==null?'':' · 设置修订 '+row.persona.version}</span>}
             {row.turn&&!turn&&<MacButton size="sm" onClick={()=>setTurn(row.turn!)}>查看此轮 {row.turn.slice(0,8)}</MacButton>}
           </div>
-          {row.timing&&<dl className="grid grid-cols-3 gap-2 text-[12px] text-[var(--c-ink)]">
+          {row.timing&&phases.some(([name])=>row.timing?.[name]!=null)&&<dl className="grid grid-cols-3 gap-2 text-[12px] text-[var(--c-ink)]">
             {phases.map(([name,label])=><div key={name}><dt className="text-[var(--c-ink-2)]">{label}</dt>
               <dd className="tabular-nums">{row.timing?.[name]==null?'未知':`${row.timing[name]} ms`}</dd></div>)}
           </dl>}

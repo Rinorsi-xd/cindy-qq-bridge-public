@@ -327,29 +327,40 @@ async function startBridge(cindy){
     try{
       const observation=native.observation({...args,scope:args.scope||serviceScope(),traceId:args.traceId||crypto.randomUUID()});
       routes[args.purpose]=observation;
-      if(args.event){
+      if(args.event&&args.purpose!=='judge'){
         const {purpose,requested,actual,verification,source,latencyMs,fallbackReason,stages}=observation;
-        diagnose(args.event,purpose==='judge'?'judgment':'generation',
+        diagnose(args.event,'generation',
           args.status==='ok'&&(!actual.model||!actual.providerId||!requested)?'unverified':args.status||'ok',
           {route:{purpose,requested:requested?{model:requested.model,providerId:requested.providerId}:null,actual,verification,source},reason:fallbackReason||args.timing?.errorCode,
            elapsed:latencyMs,timing:{inbound:stages.inbound,queue:stages.queue,context:stages.preprocess,
              generation:stages.inference,fetch:stages.fetch,delivery:stages.deliver}});
       }
       void rpc('route/record',{observation}).catch(()=>{});
+      return observation;
     }catch{ /* No account or binding during startup. */ }
   }
-  async function model(prompt,requestedRoute,purpose='life',e,deadline){
+  async function model(prompt,requestedRoute,purpose='life',e,deadline,diagnostic){
     const started=Date.now(),traceId=e?.traceId||crypto.randomUUID(),scope=e?.scope?companion.scopeOf(e):undefined;
     const route=requestedRoute??null;
     let r,recorded=false;
-    const report=status=>{if(!recorded) observeRoute({purpose,requested:route,receipt:r,traceId,scope,started,status,event:purpose==='judge'?e:undefined});recorded=true;};
+    const report=status=>{
+      if(recorded)return;
+      recorded=true;
+      const observed=observeRoute({purpose,requested:route,receipt:r,traceId,scope,started,status});
+      if(diagnostic&&observed){
+        const {actual,requested,verification,source}=observed;
+        diagnostic.route={purpose,actual,requested:requested?{model:requested.model,providerId:requested.providerId}:null,verification,source};
+      }
+    };
     const timer=deadline?setTimeout(()=>report('timeout'),deadline):null;
     try{
     r=await cindy.send({type:'cindy-request',kind:'oneshot_text',expectJson:true,maxTokens:512,prompt});
     // Cindy selects the fast channel at the host. Its receipt supplies only the model.
     if(route&&r)r={...r,fallbackReason:'ONESHOT_ROUTE_UNSUPPORTED'};
-    if(!r?.ok) throw Error('判断暂不可用');
-    const answer=JSON.parse(r.text);report(route?'unsupported':'ok');return answer;
+    if(!r?.ok)throw Object.assign(Error('判断暂不可用'),{code:r?.errorCode});
+    let answer;
+    try{answer=JSON.parse(r.text);}catch{throw Object.assign(Error('判断结果格式无效'),{code:'BAD_MODEL_OUTPUT'});}
+    report(route?'unsupported':'ok');return answer;
     }finally{clearTimeout(timer);report('error');}
   }
   const emotionModels=globalThis.qqBridge['emotion-decisions'];
@@ -662,7 +673,7 @@ async function startBridge(cindy){
     void rpc('trace/append',{roomKey:e.roomKey,kind:'judge',stage,decision,summary,
       meta:{traceId:e.traceId,eventId:e.eventId,messageId:e.messageId,...meta}}).catch(()=>{});
   }
-  let activeJudges=0;
+  let activeJudges=0, slowAmbientUntil=0;
   function judgmentPrompt(turn,room,policy,links){
     const now=Date.now();
     const c=config(), publicPersona=inbound.redactGroupInput(context.persona(c)).slice(0,1600);
@@ -680,23 +691,35 @@ async function startBridge(cindy){
       diagnose(event,'judgment',ambient?'busy':'degraded',{reason:'JUDGE_BUSY'});
       decisionLog(event,'social_judgment',ambient?'判断服务忙，本轮不主动插话':'判断服务忙，已按定向回复降级','skip');return null;
     }
-    const budget=turn.kind==='smart'?2500:750;
+    // A slow fast-model call should not cause a stream of dropped chimes.
+    // Only ambient decisions can wait longer. Keep the short @ fallback.
+    const budget=ambient?(start<slowAmbientUntil?10000:6000):750;
+    const diagnostic={budgetMs:budget};
     let status='timeout';
     const result=await context.limited(async()=>{
       activeJudges++;
       try{
-        const answer=await model(prompt,config().socialModelRoute,'judge',event,budget);
-        status=answer&&typeof answer.reply==='boolean'?'ok':'invalid';return answer;
-      }catch{status='error';return null;}finally{activeJudges--;}
+        const answer=await model(prompt,config().socialModelRoute,'judge',event,budget,diagnostic);
+        status=answer&&typeof answer.reply==='boolean'?'ok':'invalid';
+        if(status==='invalid')diagnostic.reason='BAD_MODEL_OUTPUT';
+        // A directed turn can still carry valid care or follow-up fields.
+        return status==='ok'||!ambient?answer:null;
+      }catch(err){
+        const code=err?.code;
+        status=code==='TIMEOUT'?'timeout':'error';
+        diagnostic.reason=['NO_CANDIDATE','BAD_MODEL_OUTPUT','PERMISSION_DENIED','RATE_LIMITED','INVALID_PARAMS','TIMEOUT','CANCELLED'].includes(code)?code:'JUDGE_FAILED';
+        return null;
+      }finally{activeJudges--;}
     },budget,null);
     const hint={banter:'玩笑',request:'请求',support:'倾诉',ambient:'旁人对话',uncertain:'不确定'};
     const info=Object.hasOwn(hint,result?.reason)?hint[result.reason]:'';
     const elapsed=Date.now()-start;
+    if(ambient&&(status==='timeout'||(status==='ok'&&elapsed>=4000)))slowAmbientUntil=Date.now()+10*60000;
     const detail=status==='ok'?(result.reply?'建议回应':'建议沉默')+info:({timeout:'判断超时',error:'判断失败',invalid:'判断缺字段'})[status];
     const degraded=turn.kind!=='smart'&&status!=='ok';
     decisionLog(event,'social_judgment',detail+(degraded?'，已按定向回复降级':'')+' · '+turn.rows.length+' 条消息 · '+elapsed+'ms',
       degraded?'degraded':status,{elapsed,...(degraded?{originalDecision:status}:{})});
-    diagnose(event,'judgment',degraded?'degraded':status,{elapsed,...(status==='timeout'?{reason:'TIMEOUT'}:{})});
+    diagnose(event,'judgment',degraded?'degraded':status,{...diagnostic,elapsed,...(status==='timeout'?{reason:'TIMEOUT'}:{})});
     return result;
   }
   async function prepareMedia(e){
@@ -1082,7 +1105,9 @@ async function startBridge(cindy){
     if(scene.silent){
       if(c.life.enabled&&e.groupId)life.observe(e,s,null,rows,material);
       merged?.report('reply',merged.advice.reply?.choice==='silent');
-      diagnose(e,'turn','silent');decisionLog(e,'group_choice','本轮不插话','skip');
+      const unavailable=kind==='smart'&&result==null;
+      diagnose(e,'turn',unavailable?'skipped':'silent');
+      decisionLog(e,'group_choice',unavailable?'未取得判断，跳过主动接话':'本轮不插话','skip');
       try{await save();}catch(err){diagnose(e,'ledger','error',failureEvidence(err));throw err;}
       return;
     }

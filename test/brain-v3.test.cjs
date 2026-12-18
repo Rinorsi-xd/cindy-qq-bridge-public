@@ -3978,9 +3978,73 @@ test('directed judgment timeout replies once and late ambient or directed judgme
   data.inbound({groupId,roomKey,senderId:'1401',text:'普通旁聊'});
   await data.notify('inbox');await eventually(()=>data.timers.some(row=>row.time===data.now+defaults.smartChimeBatchWindowMs));
   data.advance(defaults.smartChimeBatchWindowMs);await eventually(()=>settle);
-  data.advance(2500);await eventually(()=>data.traces.some(row=>row.stage==='group_choice'&&row.decision==='skip'));
+  data.advance(6000);await eventually(()=>data.traces.some(row=>row.stage==='group_choice'&&row.decision==='skip'));
   settle({reply:true,index:0,confidence:1,reaction:'heart'});await new Promise(resolve=>setImmediate(resolve));
   assert.equal(data.host('tasks.send').length,1);assert.equal(data.node('send').length,1);assert.equal(data.node('react').length,0);
+});
+
+test('a failed fast decision records one sanitized diagnosis without losing the directed reply',async()=>{
+  const {data,enter,quiet}=await nativeMemoryFixture({life:{enabled:true}});
+  for(const [call,reason] of [[{ok:false,errorCode:'NO_CANDIDATE'},'NO_CANDIDATE'],['malformed-secret','BAD_MODEL_OUTPUT'],
+    [{ok:false,errorCode:'private-value'},'JUDGE_FAILED']]){
+    data.models.push(call);
+    const current=await enter('有人在吗');
+    const judgments=data.node('diagnostics/record').filter(row=>row.stage==='judgment');
+    assert.equal(judgments.length,current.number);
+    const row=judgments.at(-1);
+    assert.equal(row.status,'degraded');
+    assert.equal(row.reason,reason);
+    assert.equal(row.route.purpose,'judge');
+    assert.doesNotMatch(JSON.stringify(row),/malformed-secret|private-value/u);
+    await quiet(current.number);
+  }
+});
+
+test('slow ambient judgment gets a bounded grace window without retries or permanent deadline changes',async()=>{
+  const groupId='1101',roomKey='group:'+groupId;
+  const data=await fixture(v3({groupPolicies:{[groupId]:{mode:'smart',smartChimeCooldownSec:0}},smartChimeBatchWindowMs:100}),
+    {},{...mockRuntime,selfId:'1301'});
+  const judgments=()=>data.node('diagnostics/record').filter(row=>row.stage==='judgment');
+  async function begin(text){
+    let done;
+    data.models.push(()=>new Promise(resolve=>{done=resolve;}));
+    data.inbound({groupId,roomKey,senderId:'1401',text});
+    await data.notify('inbox');
+    await eventually(()=>data.timers.some(t=>t.time===data.now+100));
+    data.advance(100);
+    await eventually(()=>done);
+    return done;
+  }
+  const first=await begin('刚刚开的新档');
+  data.advance(2500);
+  assert.equal(judgments().length,0);
+  data.advance(3499);
+  assert.equal(judgments().length,0);
+  data.advance(1);
+  await eventually(()=>data.traces.some(x=>x.stage==='group_choice'));
+  assert.equal(judgments()[0].status,'timeout');
+  assert.equal(judgments()[0].budgetMs,6000);
+  first({reply:true,index:0,confidence:1});
+  await new Promise(resolve=>setImmediate(resolve));
+  const next=await begin('周末玩什么游戏');
+  data.advance(8200);
+  assert.equal(judgments().length,1);
+  next({reply:false,index:0,confidence:1});
+  await eventually(()=>data.traces.filter(x=>x.stage==='group_choice').length===2);
+  assert.equal(judgments()[1].status,'ok');
+  assert.equal(judgments()[1].elapsed,8200);
+  assert.equal(judgments()[1].budgetMs,10000);
+  data.advance(601000);
+  const final=await begin('新作终于上线了');
+  data.advance(6000);
+  await eventually(()=>judgments().length===3);
+  assert.equal(judgments()[2].status,'timeout');
+  assert.equal(judgments()[2].budgetMs,6000);
+  final({reply:true,index:0,confidence:1});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(data.modelCalls.length,3);
+  assert.equal(data.host('tasks.send').length,0);
+  assert.equal(data.node('send').length,0);
 });
 
 test('a truncated original request asks for the full input and never starts the model or work',async()=>{

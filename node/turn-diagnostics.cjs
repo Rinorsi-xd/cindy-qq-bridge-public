@@ -14,6 +14,7 @@ const statuses = new Set(['ok','pending','timeout','empty','too_large','missing'
 const reasons = new Set(['IM_OUTPUT_UNAVAILABLE','IM_OUTPUT_MISSING','IM_OUTPUT_INVALID','IM_RUN_FAILED','IM_RUN_CANCELLED','IM_RUN_EXPIRED',
   'IM_RUN_REJECTED','IM_RUN_CHANGED','IM_BINDING_CHANGED','IM_SCOPE_EXPIRED','IM_SESSION_CHANGED','PERMISSION_DENIED','ROUTE_UNAVAILABLE',
   'REMOTE_ROUTE_UNSUPPORTED','ONESHOT_ROUTE_UNSUPPORTED','ROUTE_MISMATCH','RESPONSE_TOO_LARGE','PAYLOAD_TOO_LARGE','TIMEOUT','NOT_FOUND',
+  'NO_CANDIDATE','BAD_MODEL_OUTPUT','RATE_LIMITED','INVALID_PARAMS','CANCELLED','JUDGE_FAILED',
   'PROGRESS_UNAVAILABLE','TASK_NOT_FOUND','TASK_RECOVERING','UNSUPPORTED_OPERATION','OUTPUT_EMPTY','JUDGE_BUSY','INPUT_INCOMPLETE',
   'MEDIA_DECODER','LIFE_ORGANIZE','HOST_NOT_READY','ONEBOT_LATE_ACK','ORDER_CHANGED','RECOVERY_LIMIT','RECOVERY_INTERRUPTED','DELIVERY_UNKNOWN','ONEBOT_TIMEOUT','NOT_SENT','UNCLASSIFIED']);
 const durations = ['inbound','queue','judgment','context','generation','fetch','recovery','delivery'];
@@ -85,7 +86,7 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
       item.reason??='UNCLASSIFIED';
       item.error={message:errorMessages[item.reason]??'该阶段未正常完成。',frames,requestBytes,requestLimit};
     }
-    for(const key of ['elapsed','attempts','pages']){const n=bounded(input[key],300000);if(n!==null)item[key]=n;}
+    for(const key of ['elapsed','attempts','pages','budgetMs']){const n=bounded(input[key],300000);if(n!==null)item[key]=n;}
     if(input.persona&&typeof input.persona.configured==='boolean'){
       const size=bounded(input.persona.length,32000);
       const version=bounded(input.persona.version,Number.MAX_SAFE_INTEGER);
@@ -136,7 +137,25 @@ function createTurnDiagnostics(root,{now=Date.now,byteLimit=maxBytes,rowLimit=16
     load();
     if(!Array.isArray(scopes))return {items:[],incidents:[],recovered:0,failed:0};
     const keys=new Set(scopes.slice(0,160).map(scopeKey));
-    const rows=buffer.rows.filter(({key,item})=>keys.has(key)&&item.at>now()-maxAge).map(row=>row.item).reverse();
+    // Older releases wrote a route and a result for one judgment. Combine
+    // only matching pairs on read, retaining the result and its room boundary.
+    const rows=[], pending=new Map(), cutoff=now()-maxAge;
+    for(let i=buffer.rows.length-1;i>=0;i--){
+      const {key,item}=buffer.rows[i];
+      if(!keys.has(key)||item.at<=cutoff)continue;
+      if(item.stage==='judgment'){
+        const id=key+'/'+item.turn, index=pending.get(id);
+        if(index!==undefined&&!!rows[index].route!==!!item.route){
+          const [result,observation]=item.route?[rows[index],item]:[item,rows[index]];
+          rows[index]={...result,route:observation.route};
+          if(!result.reason&&observation.reason)rows[index].reason=observation.reason;
+          pending.delete(id);
+          continue;
+        }
+        pending.set(id,rows.length);
+      }
+      rows.push(item);
+    }
     const incidents=new Map();
     for(const item of rows){
       if(!alerts.has(item.status))continue;

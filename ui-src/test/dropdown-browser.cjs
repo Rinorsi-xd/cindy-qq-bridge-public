@@ -46,6 +46,8 @@ const server = http.createServer(async (req, res) => {
       const turn='11111111-1111-4111-8111-111111111111';
       const at=Date.now();
       data={items:[{turn,at,stage:'fetch',status:'missing',elapsed:900,attempts:2,reason:'IM_OUTPUT_UNAVAILABLE'},
+        {turn,at,stage:'judgment',status:'timeout',reason:'TIMEOUT',budgetMs:6000,elapsed:6000,
+          route:{purpose:'judge',actual:{model:'fixture-fast'}}},
         {turn,at,stage:'reserve',status:'error',reason:'INVALID_REQUEST',
           error:{message:'宿主拒绝请求参数。',requestBytes:262166,requestLimit:262144,frames:['main.js:31:27']}},
         {turn,at,stage:'context',status:'ok',persona:{configured:true,length:42,version:7}}],
@@ -323,7 +325,8 @@ async function run() {
       await click('定位最近一轮');
       await until(()=>actions.some(row=>row.action==='diagnostics.traces'&&!!row.payload.turn),'open diagnostic turn');
       await until(()=>evaluate("document.querySelector('main').innerText.includes('设置修订 7')"),'version-only persona diagnostic');
-      assert.ok(await evaluate("document.querySelector('main').innerText.includes('INVALID_REQUEST') && document.querySelector('main').innerText.includes('预留防重记录')"));
+      await until(()=>evaluate("document.querySelector('main').innerText.includes('INVALID_REQUEST') && document.querySelector('main').innerText.includes('预留防重记录')"),'redacted reserve details');
+      await until(()=>evaluate("document.querySelector('main').innerText.includes('等待上限 6 秒') && document.querySelector('main').innerText.includes('判断模型 · fixture-fast')"),'judgment deadline and model');
       await evaluate("[...document.querySelectorAll('summary')].find(node=>node.textContent.includes('查看脱敏栈帧')).click()");
       assert.ok(await evaluate("document.querySelector('details[open]').innerText.includes('main.js:31:27')"));
       assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth"));
