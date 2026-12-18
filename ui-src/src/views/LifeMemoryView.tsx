@@ -10,7 +10,7 @@ import {
   Trash2,
   Users,
 } from 'lucide-react';
-import type { AppSnapshot, LifeArc, MemoryTimelineItem, OrganizedLife, PrivateCare, VisibilityScope } from '../types';
+import type { AppSnapshot, LifeArc, MemberRelationship, MemoryTimelineItem, OrganizedLife, PrivateCare, VisibilityScope } from '../types';
 import { rpc } from '../lib/bridge';
 import { formatRelativeTime, VISIBILITY_META } from '../lib/format';
 import { EmptyState, MacButton, MacSegmented, MacSheet, MacSwitch, Pill, QqAvatar, SectionTitle } from '../components/ui';
@@ -34,10 +34,54 @@ function isMemberItem(item: MemoryTimelineItem): boolean {
 }
 
 function isMeaningfulPerson(item: MemoryTimelineItem): boolean {
+  if (item.relationship) return true;
   const title = (item.title || '').trim();
   const content = (item.content || '').trim();
   if (!content || content === title) return false;
   return true;
+}
+
+function Affinity({ bond, details = false }: { bond: MemberRelationship; details?: boolean }) {
+  const {score, level, facts} = bond;
+  const accent = score >= 54 ? 'var(--c-pink, #c5547c)' : 'var(--c-blue)';
+  const groups: [string, string[]][] = [
+    ['称呼', facts.address ? [facts.address] : []], ['喜欢', facts.likes ?? []],
+    ['边界', facts.boundaries ?? []], ['共同梗', facts.jokes ?? []],
+  ];
+  const totals: [string, number][] = [
+    ['初始', 30], ['双向互动', bond.interaction], ['跨天交流', bond.continuity], ['相处感受', bond.trust],
+  ];
+  return <div className="flex flex-col gap-2 min-w-0">
+    <div className="flex items-center gap-1.5 text-[12px]">
+      <Heart aria-hidden="true" className="w-3.5 h-3.5" style={{color:accent}} fill={score >= 54 ? 'currentColor' : 'none'}/>
+      <span className="font-medium">{level}</span>
+      <span className="ml-auto tabular-nums text-[var(--c-ink-2)]">好感度 <strong className="text-[var(--c-ink)]">{score}</strong> / 100</span>
+    </div>
+    <div role="meter" aria-label="本群好感度" aria-valuenow={score} aria-valuemin={0} aria-valuemax={100}
+      className="rounded-full h-1.5 overflow-hidden" style={{background:'var(--c-subtle)'}}>
+      <div className="h-full rounded-full" style={{width:score+'%',background:accent}}/>
+    </div>
+    {details && <>
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-1">
+        {totals.map(([label, n])=><div key={label} className="rounded-xl px-3 py-2" style={{background:'var(--c-subtle)'}}>
+          <div className="text-[11px] text-[var(--c-ink-2)]">{label}</div>
+          <div className="font-semibold text-[16px] tabular-nums">{label!=='初始'&&n>0?'+':''}{n}</div>
+        </div>)}
+      </div>
+      <p className="text-[12px] text-[var(--c-ink-2)] leading-relaxed m-0">
+        计分记录覆盖 {bond.dates} 天，共 {bond.count} 次双向互动。每天最多计 3 次，相同内容不重复计分。前 3 次每次加 12 分。分数仅在本机显示。
+      </p>
+      <div className="mt-2 font-semibold text-[13px]">在这个群记住的事</div>
+      {groups.every(([,v])=>!v.length) && <div className="text-[12px] text-[var(--c-ink-2)]">还没有明确偏好。群友可以说「以后叫我阿北」或「我喜欢独立游戏」。</div>}
+      {groups.filter(([,v])=>v.length>0).map(([label, entries])=>
+        <div className="flex items-start gap-2 text-[12px]" key={label}>
+          <span className="shrink-0 w-12 py-1 text-[var(--c-ink-2)]">{label}</span>
+          <div className="flex flex-wrap gap-1.5 min-w-0">{entries.map(v=>
+            <span key={v} className="rounded-lg px-2.5 py-1 break-words max-w-full" style={{background:'var(--c-subtle)'}}>{v}</span>)}</div>
+        </div>)}
+      <div className="mt-2 font-semibold text-[13px]">近期互动</div>
+    </>}
+  </div>;
 }
 
 export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps) {
@@ -102,10 +146,14 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
       else docs.push(item);
     }
     const known = new Map(people.map(row=>[row.id,row]));
-    for (const [,records] of organized.rooms) {
+    for (const [roomKey,records] of organized.rooms) {
       for (const impression of records.impressions ?? []) {
-        if (query.trim() && !impression.content.toLowerCase().includes(query.trim().toLowerCase())) continue;
-        known.set(impression.id,impression);
+        const group = snap.groups.find(g=>g.groupId===roomKey.slice(6));
+        const sourceLabel = group?.groupName || '仅原群';
+        const facts=impression.relationship?.facts ?? {};
+        const searchable=[impression.title, impression.content, sourceLabel, impression.relationship?.level, ...Object.values(facts).flat()];
+        if (query.trim() && !searchable.join(' ').toLowerCase().includes(query.trim().toLowerCase())) continue;
+        known.set(impression.id,{...impression,sourceLabel});
       }
     }
     const sortedPeople=[...known.values()].sort((a,b)=>b.at-a.at);
@@ -342,7 +390,7 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
         <div>
           <SectionTitle
             title="熟人印象簿"
-            subtitle="按印象收纳成紧凑人物卡片，默认只展示有真实印象的熟人，不熟的路人自动收起防卡顿"
+            subtitle="同一个人在不同群分别记忆。点开卡片查看好感度依据、喜欢的事和相处边界。"
             action={
               unfamiliarCount > 0 ? (
                 <button
@@ -363,13 +411,13 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
                 description={
                   unfamiliarCount > 0
                     ? `已自动收纳 ${unfamiliarCount} 位仅露过面、暂无印象的群友；常互动后会自动出现在这里。`
-                    : '和群友互动多起来后，小汐会记住他们的梗、习惯与性格，收纳在这里。'
+                    : '开启本群记忆和复盘后，可以在这里查看群友明确表达的称呼、喜好、边界和共同梗。'
                 }
               />
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2.5">
+              <div className="grid gap-3" style={{gridTemplateColumns:'repeat(auto-fill, minmax(min(100%, 232px), 1fr))'}}>
                 {visiblePeople.map((person) => {
                   const w = normalizeWeight(person.weight);
                   return (
@@ -377,7 +425,7 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
                       key={person.id}
                       type="button"
                       onClick={() => setInspecting(person)}
-                      className="mac-card mac-card-interactive p-3 text-left flex flex-col gap-2 cursor-pointer"
+                      className="mac-card mac-card-interactive min-w-0 p-3.5 text-left flex flex-col gap-3 cursor-pointer"
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
                         <QqAvatar
@@ -389,15 +437,17 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
                         />
                         <div className="min-w-0 flex-1">
                           <div className="text-[12.5px] font-semibold text-[var(--c-ink)] truncate">{person.title}</div>
-                          <div className="text-[10.5px] text-[var(--c-ink-3)] truncate">{person.sourceLabel}{person.interactionCount !== undefined && ` · ${person.interactionCount} 次互动 · ${person.pairedCount ?? 0} 次双向`}</div>
+                          <div className="text-[11px] text-[var(--c-ink-2)] truncate">{person.sourceLabel}</div>
                         </div>
                       </div>
+                      {person.relationship && <Affinity bond={person.relationship}/>}
                       <p className="m-0 text-[11.5px] text-[var(--c-ink-2)] leading-snug line-clamp-2 min-h-[30px]">
                         {person.content === person.title ? '暂无具体印象，仅留档' : person.content}
                       </p>
-                      <div className="flex items-center justify-between text-[10.5px] text-[var(--c-ink-3)]">
+                      <div className="mt-auto flex items-center justify-between text-[10.5px] text-[var(--c-ink-3)]">
                         <span>{formatRelativeTime(person.at)}</span>
-                        {w !== null ? <span className="tabular-nums">权重 {w}%</span> : null}
+                        {person.interactionCount !== undefined ? <span className="tabular-nums">近期 {person.interactionCount} 次互动 · {person.pairedCount ?? 0} 次双向</span>
+                          : w !== null ? <span className="tabular-nums">权重 {w}%</span> : null}
                       </div>
                     </button>
                   );
@@ -540,12 +590,13 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
           <div className="flex flex-col gap-3">
             <div className="flex items-center gap-2">
               <Pill tone={(VISIBILITY_META[inspecting.visibility] || VISIBILITY_META.private).tone}>
-                {(VISIBILITY_META[inspecting.visibility] || VISIBILITY_META.private).label}
+                {inspecting.relationship ? '只用于本群对话' : (VISIBILITY_META[inspecting.visibility] || VISIBILITY_META.private).label}
               </Pill>
               {normalizeWeight(inspecting.weight) !== null ? (
                 <Pill tone="neutral">检索权重 {normalizeWeight(inspecting.weight)}%</Pill>
               ) : null}
             </div>
+            {inspecting.relationship && <Affinity bond={inspecting.relationship} details/>}
             <div
               className="rounded-xl p-3.5 text-[13px] text-[var(--c-ink)] leading-relaxed whitespace-pre-wrap selectable border border-[var(--c-hairline)]"
               style={{ background: 'var(--c-subtle)' }}
@@ -592,7 +643,7 @@ export function LifeMemoryView({ snap, onRefresh, onToast }: LifeMemoryViewProps
       <MacSheet
         open={Boolean(forgetting)}
         title="彻底遗忘这条记录？"
-        subtitle="将同时删除原条目、清理检索索引与摘要缓存，避免后续对话重新带入。"
+        subtitle={forgetting?.relationship ? '将清除这位成员在本群的好感度、称呼、喜好、边界和共同梗。其他群和 QQ 原消息不受影响。' : '将同时删除原条目、清理检索索引与摘要缓存，避免后续对话重新带入。'}
         onClose={() => setForgetting(null)}
         footer={
           <>

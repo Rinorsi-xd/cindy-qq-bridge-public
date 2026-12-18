@@ -1292,6 +1292,44 @@ async function nativeMemoryFixture(options={}){
   return {a,b,owner,data,enter,quiet,view};
 }
 
+test('ambient chime gets familiar row indices only, without names, scores or preference data',async()=>{
+  const groupId='1101',roomKey='group:'+groupId;
+  const data=await fixture(v3({groupPolicies:{[groupId]:{mode:'smart',memoryScope:'group'}},smartChimeBatchWindowMs:100,
+    life:{...defaults.life,enabled:true,reflectionEnabled:true}}),{},{...mockRuntime,selfId:'1301'});
+  let seen;
+  data.organized=({scope,forSpeakers})=>{
+    seen={room:scope.roomKey,forSpeakers:Array.from(forSpeakers)};
+    return {familiarRows:[1,-1,42,'bad-index'],relationship:{address:'姓名哨兵',score:66,likes:['喜好哨兵']}};
+  };
+  data.inbound({groupId,roomKey,senderId:'1401',text:'新出的游戏'});
+  data.inbound({groupId,roomKey,senderId:'1402',text:'一起开黑吗'});
+  data.models.push({reply:false,index:1,confidence:1});
+  await data.notify('inbox');
+  await eventually(()=>data.timers.some(t=>t.time===data.now+100));
+  data.advance(100);
+  await eventually(()=>data.modelCalls.length);
+  assert.deepEqual(seen,{room:roomKey,forSpeakers:['1401','1402']});
+  assert.match(data.modelCalls[0].prompt,/本群熟人本轮发言的 index 为 1。/u);
+  assert.doesNotMatch(data.modelCalls[0].prompt,/姓名哨兵|喜好哨兵|bad-index|1402|"score"/u);
+});
+
+test('only the active group sender receives relationship cues and never an affinity number',async()=>{
+  const {a,b,data,enter,quiet,view}=await nativeMemoryFixture({life:{enabled:true,reflectionEnabled:true}});
+  const cues={level:'聊得来',familiar:true,likes:['冰河棋社甲组限定']};
+  data.organized=({scope,forMember})=>({memories:[],experiences:[],
+    ...(scope.roomKey==='group:'+a&&forMember==='1401'?{relationship:cues}:{})});
+  const first=await enter('冒个泡');
+  assert.deepEqual(view(first.turn).relationship,cues);
+  assert.equal(view(first.turn).familiar,true);
+  await quiet(first.number);
+  for(const [room,extra] of [[b,{}],[a,{senderId:'1402'}],[null,{}]]){
+    const next=await enter('晚上好',room,extra);
+    assert.equal(view(next.turn).relationship,undefined);
+    assert.doesNotMatch(next.turn.context,/冰河棋社甲组限定/u);
+    await quiet(next.number);
+  }
+});
+
 test('native lanes keep group, opted-in public memory, and private owner records isolated',async()=>{
   const {a,b,data,enter,quiet,view}=await nativeMemoryFixture();
   data.archive.writeDoc({path:'memory/GLOBAL.md',content:'全局文档哨兵，口令：top-secret'});

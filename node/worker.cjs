@@ -2201,14 +2201,21 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     'life/organize': input => {
       const scope=organizedScope(input);
       if(!config.life.enabled||!config.life.reflectionEnabled)throw fault('PERMISSION_DENIED');
+      if(scope.roomKey.startsWith('group:')&&config.groupPolicies[scope.roomKey.slice(6)]?.memoryScope==='off'){
+        return {changed:false,remaining:0};
+      }
       const result=organizer.materialize({...input,scope});
       if(result.changed)changed();
       return result;
     },
     'life/organized_read':input=>{
       const scope=organizedScope(input);
+      const canRecall=scope.roomKey.startsWith('group:')&&config.groupPolicies[scope.roomKey.slice(6)]?.memoryScope!=='off';
+      if(Array.isArray(input.forSpeakers))return canRecall&&config.life.enabled&&config.life.reflectionEnabled?
+        organizer.list({scope,forSpeakers:input.forSpeakers}):{familiarRows:[]};
       const result=organizer.list({scope,withSources:input.withSources===true&&!scope.roomKey.startsWith('group:'),
-        includeImpressions:input.includeImpressions===true});
+        includeImpressions:input.includeImpressions===true,
+        ...(canRecall&&config.life.enabled&&config.life.reflectionEnabled&&input.forMember?{forMember:input.forMember}:{})});
       const room=roomOf(scope.roomKey);
       if(input.includeImpressions===true&&room.roomType==='group'){
         const current=result.impressions??[],seen=new Set(current.map(row=>row.id));

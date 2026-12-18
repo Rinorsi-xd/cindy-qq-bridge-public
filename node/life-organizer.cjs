@@ -4,6 +4,7 @@ const {ScopedState, scopeOf, requestHash, fault} = require('./scoped-state.cjs')
 const {atomicWrite} = require('./session-buffer.cjs');
 const {redactGroupInput} = require('../lib/inbound.cjs');
 const {privateLookup} = require('../lib/tickets.cjs');
+const relationships = require('./relationships.cjs');
 
 const WEEK = 7 * 86400000;
 const DAY = 86400000;
@@ -59,12 +60,13 @@ function collectImpressions(life,rows,time){
   const batch=new Map();
   for(const row of rows){
     if(row.omitMemory||row.semantic&&row.semantic.impression!=='retain')continue;
-    if(!/^[1-9]\d{0,15}$/u.test(row.senderId||'')||!Number.isFinite(row.timestamp))continue;
+    if(!/^[1-9]\d{0,15}$/u.test(row.senderId||'')||!Number.isFinite(row.timestamp)||row.simulated||
+      row.quote||row.replyToId||row.forwardText||row.forwardTail||row.textTruncated||row.hasAttachment)continue;
     const text=evidenceText(row.text);
     if(!text||(!row.semantic&&(/^(?:收到|哈哈+|好+|谢谢|嗯+|可以|晚安|早安)[！!。\s]*$/u.test(text)||
        /(?:说过|说了|转述|别人说|听说|替.{0,8}说)/iu.test(text)))||/手机号|邮箱|真名|QQ号/iu.test(text))continue;
     const list=batch.get(row.senderId)||[];
-    list.push({id:row.id,at:row.timestamp,excerpt:text.slice(0,67).toWellFormed(),
+    list.push({id:row.id,at:row.timestamp,fullText:text,excerpt:text.slice(0,67).toWellFormed(),
       replies:[...new Set(row.replyIds??[])].slice(0,4),label:row.senderName});
     batch.set(row.senderId,list);
   }
@@ -86,8 +88,10 @@ function collectImpressions(life,rows,time){
     if(!recent.length)continue;
     if(!prior&&Object.keys(people).length>=120)continue;
     const label=list.at(-1).label;
+    const bond=relationships.advance(prior,list);
+    if(JSON.stringify(prior?.bond)!==JSON.stringify(bond))changed=true;
     people[id]={...prior,label:typeof label==='string'&&evidenceText(label)&&!/^\d+$/u.test(label)?label.slice(0,36):prior?.label??'群友',
-      evidence:recent};
+      evidence:recent,bond};
   }
   return changed;
 }
@@ -149,20 +153,36 @@ function createLifeOrganizer(root, {readEvidence, now=Date.now}) {
     const scope=scopeOf(input.scope), {state}=db.load(scope);
     const life=state.organizedLife;
     const visibility=scope.roomKey.startsWith('group:')?'group':'private';
+    // The quick judge only needs to know which message indices are familiar.
+    if(Array.isArray(input.forSpeakers)){
+      const familiarRows=[];
+      if(visibility==='group')input.forSpeakers.slice(0,40).forEach((id,index)=>{
+        if(typeof id!=='string'||!/^[1-9]\d{0,15}$/u.test(id))return;
+        const row=life?.impressions?.[id];
+        if(row?.evidence?.length&&relationships.cues(row,state.people[JSON.stringify(id)]).familiar)familiarRows.push(index);
+      });
+      return {familiarRows};
+    }
     const rows=kind=>Object.values(life?.[kind]??{}).filter(row=>!row.forgotten).sort((a,b)=>b.updatedAt-a.updatedAt)
       .slice(0,kind==='memories'?40:20).map(({id,content,updatedAt,sources,edited,category})=>({id,content,updatedAt,visibility,sourceCount:sources.length,edited,category,
         ...(input.withSources===true?{sources}:{})}));
     const result={memories:rows('memories'),experiences:rows('experiences')};
+    if(visibility==='group'&&typeof input.forMember==='string'&&/^[1-9]\d{0,15}$/u.test(input.forMember)){
+      const row=life?.impressions?.[input.forMember];
+      if(row?.evidence?.length)result.relationship=relationships.cues(row,state.people[JSON.stringify(input.forMember)]);
+    }
     if(input.includeImpressions===true&&visibility==='group'){
       result.impressions=Object.entries(life?.impressions??{}).flatMap(([memberId,row])=>{
         const seeds=row.evidence??[];
         const paired=seeds.filter(x=>x.replies.length).length;
-        if(seeds.length<2&&!paired)return [];
+        if(!seeds.length)return [];
+        const relationship=relationships.describe(row,state.people[JSON.stringify(memberId)]);
+        if(seeds.length<2&&!paired&&!relationship.remembered&&!relationship.count)return [];
         const topics=[...new Set([...seeds].reverse().map(x=>x.excerpt))].slice(0,3);
         return [{id:'member:'+scope.roomKey.slice(6)+':'+memberId,kind:'impression',memberId,visibility:'group',
           sourceGroupId:scope.roomKey.slice(6),sourceLabel:'本群互动',title:row.label,content:row.label+' · 聊到'+topics.map(x=>'「'+x+'」').join('、'),
           at:seeds.at(-1).at,updatedAt:seeds.at(-1).at,interactionCount:seeds.length,pairedCount:paired,
-          sourceIds:seeds.slice(-8).map(x=>x.id),forgettable:true}];
+          sourceIds:seeds.slice(-8).map(x=>x.id),relationship,editable:false,forgettable:true}];
       });
     }
     return result;
@@ -171,6 +191,14 @@ function createLifeOrganizer(root, {readEvidence, now=Date.now}) {
     const {file,state}=db.load(scope);
     if(!state.organizedLife?.impressions?.[memberId])return false;
     state.organizedLife.impressions[memberId]={forgottenAt:now(),evidence:[]};
+    // A forgotten nickname or trust score must not return via the profile or a replay.
+    delete state.people[JSON.stringify(memberId)];
+    for(const entry of Object.values(state.requests)){
+      if(entry.result?.profile?.memberId===memberId){
+        entry.result.profile=null;
+        entry.result.emotion=null;
+      }
+    }
     atomicWrite(file,JSON.stringify(state),{durable:true});
     return true;
   }

@@ -42,6 +42,15 @@ const server = http.createServer(async (req, res) => {
     if (action === 'get_state') data = snapshot;
     if (action === 'releases.open') data = releases.open(payload);
     if (action === 'releases.read') data = releases.markRead(payload);
+    if (action === 'life.organized') data={rooms:[['group:1101',{
+      memories:[],experiences:[],care:[],impressions:[{
+        id:'member:1101:1401',kind:'impression',title:'阿北',content:'一起聊游戏',visibility:'group',
+        at:Date.now(),sourceGroupId:'1101',editable:false,forgettable:true,relationship:{
+          level:'熟络',score:66,count:3,dates:1,interaction:36,continuity:0,trust:0,
+          facts:{address:'阿北',likes:['独立游戏'],boundaries:['别给我剧透'],jokes:['纸船船长']},
+        }
+      }]
+    }]]};
     if (action === 'diagnostics.traces') {
       const turn='11111111-1111-4111-8111-111111111111';
       const at=Date.now();
@@ -307,6 +316,26 @@ async function run() {
       await click('发送这一条');
       await until(()=>actions.some(item=>item.action==='capability.verify_owner'),'owner DM confirmation');
       assert.equal(actions.filter(item=>item.action==='capability.verify_owner').length,1);
+      await click('生活与印象');
+      const people="[...document.querySelectorAll('button')].find(el=>el.textContent.trim().startsWith('熟人印象'))";
+      const meter="document.querySelector('[role=meter][aria-label=本群好感度]')";
+      await until(()=>evaluate('!!'+people),'memory tabs');
+      await evaluate(people+'.click()');
+      await until(()=>evaluate(meter+"?.getAttribute('aria-valuenow')==='66'"),'group affinity');
+      await evaluate(meter+".closest('button').click()");
+      await until(()=>evaluate("['共同梗','纸船船长','相处感受','别给我剧透','彻底遗忘'].every(t=>document.body.innerText.includes(t))"),'scoped preferences');
+      assert.equal(await evaluate('!!'+button('纠正口径')),false);
+      await evaluate('Promise.all(document.querySelector("[data-mac-sheet]").getAnimations().map(a=>a.finished)).then(()=>true)');
+      assert.ok(await evaluate("(() => { const r=document.querySelector('[data-mac-sheet]').getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&r.left>=0&&r.right<=innerWidth })()"));
+      assert.ok(await evaluate("document.documentElement.scrollWidth<=innerWidth+1"));
+      await screenshot('relationship-'+theme+'-'+width);
+      await click('彻底遗忘');
+      await until(()=>evaluate('!!'+button('确认彻底遗忘')),'forget requires confirmation');
+      await key('Escape');
+      await until(()=>evaluate('!'+button('确认彻底遗忘')+' && !!'+button('彻底遗忘')),'cancel only topmost sheet');
+      assert.ok(!actions.some(item=>item.action==='memory.forget'));
+      await key('Escape');
+      await until(()=>evaluate('!'+button('彻底遗忘')),'close relationship details');
       await click('判定轨迹');
       await until(()=>evaluate('!!'+trigger('消息来源')),'trace');
       await open('消息来源');

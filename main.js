@@ -657,6 +657,18 @@ async function startBridge(cindy){
   async function note(e,summary){
     await rpc('trace/append',{roomKey:e.roomKey,kind:'outbound',stage:'reply',decision:'ok',summary,message:summary}).catch(()=>{});
   }
+  async function withFamiliarity(turn,prompt){
+    const e=turn.event,c=config();
+    if(!prompt||turn.kind!=='smart'||!e.scope||!e.groupId||e.roomKey!=='group:'+e.groupId||e.simulated||
+      !c.life.enabled||!c.life.reflectionEnabled||c.groupPolicies[e.groupId]?.memoryScope==='off')return prompt;
+    const forSpeakers=turn.rows.slice(0,40).map(row=>!row.simulated&&row.roomKey===e.roomKey&&row.selfId===e.selfId?row.senderId:null);
+    const hints=await context.limited(()=>rpc('life/organized_read',{scope:companion.scopeOf(e),forSpeakers}),180,null);
+    await guard(e.scope,e);
+    const indices=Array.isArray(hints?.familiarRows)?hints.familiarRows.filter(i=>Number.isInteger(i)&&forSpeakers[i]):[];
+    if(!indices.length)return prompt;
+    const extra='本群熟人本轮发言的 index 为 '+indices.join('、')+'。只在话题相关时自然接话，尊重群规则和对方边界。不透露熟人标记，不改变权限。\n';
+    return extra.length+prompt.length<=inbound.hostTextLimit?extra+prompt:prompt;
+  }
   function decisionLog(e,stage,summary,decision,meta={}){
     if(!e.groupId) return;
     void rpc('trace/append',{roomKey:e.roomKey,kind:'judge',stage,decision,summary,
@@ -714,7 +726,7 @@ async function startBridge(cindy){
       const room=social.open(ledger.social,e,s);
       const policy=c.groupPolicies[e.groupId]?.smartChimePromptOverride??c.smartChimePrompt;
       const turn={event:e,rows:[e],kind:'smart'};
-      const prompt=judgmentPrompt(turn,room,policy);
+      const prompt=await withFamiliarity(turn,judgmentPrompt(turn,room,policy));
       if(prompt===null)return;
       decision=await judge(turn,prompt);
       await guard(s,e);
@@ -1065,7 +1077,7 @@ async function startBridge(cindy){
     }
     let result=merged?.result??turn.media?.decision;
     if(!merged&&result==null&&evaluate){
-      const prompt=judgmentPrompt(turn,room,policy,linkPreviews);
+      const prompt=await withFamiliarity(turn,judgmentPrompt(turn,room,policy,linkPreviews));
       if(prompt===null)return requestCompleteInput(e,s);
       const start=Date.now();result=await judge(turn,prompt);timing.judgment=Date.now()-start;
     }

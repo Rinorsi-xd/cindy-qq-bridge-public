@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Plus, X } from 'lucide-react';
 import { avatarGradient } from '../lib/format';
 
@@ -191,20 +192,34 @@ export function MacSheet({
   footer?: React.ReactNode;
   widthClass?: string;
 }) {
+  const dialog = React.useRef<HTMLDivElement>(null);
+  React.useEffect(() => {
+    if (!open) return;
+    const dismiss = (event: KeyboardEvent) => {
+      const dialogs = document.querySelectorAll('[data-mac-sheet]');
+      if (event.key !== 'Escape' || event.defaultPrevented || dialogs[dialogs.length - 1] !== dialog.current) return;
+      event.preventDefault();
+      onClose();
+    };
+    document.addEventListener('keydown', dismiss);
+    return () => document.removeEventListener('keydown', dismiss);
+  }, [open, onClose]);
   if (!open) return null;
-  return (
+  // The animated view can become a containing block for fixed children.
+  return createPortal(
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'rgba(0, 0, 0, 0.36)', backdropFilter: 'blur(8px)' }}
       onClick={onClose}
     >
       <div
-        className={`animate-sheet w-full ${widthClass} rounded-[18px] border border-[var(--c-hairline-strong)] overflow-hidden`}
+        ref={dialog} data-mac-sheet="" role="dialog" aria-modal="true" aria-label={title}
+        className={`animate-sheet w-full ${widthClass} max-h-full flex flex-col rounded-[18px] border border-[var(--c-hairline-strong)] overflow-hidden`}
         style={{ background: 'var(--c-sheet)', boxShadow: 'var(--c-shadow-popover)' }}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-3 px-5 pt-4 pb-3 border-b border-[var(--c-hairline)]">
-          <div>
+          <div className="min-w-0 break-words">
             <h3 className="m-0 text-[15px] font-semibold tracking-[-0.015em] text-[var(--c-ink)]">{title}</h3>
             {subtitle ? <p className="m-0 mt-0.5 text-[12px] text-[var(--c-ink-3)]">{subtitle}</p> : null}
           </div>
@@ -227,7 +242,7 @@ export function MacSheet({
           </div>
         ) : null}
       </div>
-    </div>
+    </div>, document.body
   );
 }
 
