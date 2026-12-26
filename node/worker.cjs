@@ -32,6 +32,8 @@ const attachmentDownloadMs = {file: 5000, video: 8000};
 const mediaDeadlineMs = 19_000;
 const INBOX_LIMIT = 256;
 const DIRECTED_PREPROCESS_RESERVE = 16;
+const PRIOR_SENDER_IMAGE_WINDOW_MS = 120_000;
+const PRIOR_SENDER_IMAGE_WAIT_MS = 1500;
 const labels = {image: '[图片]', mface: '[动画表情]', forward: '[合并转发]', record: '[语音]', file: '[文件]', video: '[视频]'};
 const textSegment = text => ({type: 'text', data: {text}});
 const replySegment = id => ({type: 'reply', data: {id}});
@@ -537,6 +539,8 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
   const audio = new InboundAudio();
   let voiceJobs = 0;
   const recentMedia = new Map();
+  const lastSenderMessage = new Map();
+  const pendingSenderImage = new Map();
   const memberSnippets = new Map(), memberCandidates = new Map();
   let memberClaim;
   let inboundCount = 0;
@@ -856,6 +860,27 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       recentMedia.delete(event.groupId);
       recentMedia.set(event.groupId, [event, ...recent].slice(0, 8));
       if (recentMedia.size > 40) recentMedia.delete(recentMedia.keys().next().value);
+    }
+    if (!event.simulated && event.groupId && !event.poke && event.senderId) {
+      const senderKey = `${event.selfId}:${event.groupId}:${event.senderId}`;
+      const prior = lastSenderMessage.get(senderKey);
+      if (complete) {
+        if (event.directed && !event.replyToId && !event.images?.length && prior?.hasImages &&
+            prior.messageId && prior.messageId !== event.messageId &&
+            event.timestamp >= prior.timestamp && event.timestamp - prior.timestamp <= PRIOR_SENDER_IMAGE_WINDOW_MS) {
+          event.priorSenderImageId = prior.messageId;
+        }
+        lastSenderMessage.delete(senderKey);
+        lastSenderMessage.set(senderKey, {
+          groupId: event.groupId,
+          messageId: event.messageId,
+          timestamp: event.timestamp,
+          hasImages: Boolean(event.images?.length)
+        });
+        if (lastSenderMessage.size > 256) lastSenderMessage.delete(lastSenderMessage.keys().next().value);
+      } else {
+        lastSenderMessage.delete(senderKey);
+      }
     }
     if(deliver||sampled||!event.groupId)appendTrace({roomKey: event.roomKey, kind: 'inbound', stage: event.simulated ? 'sandbox_inject' : 'onebot_receive',
       summary: 'OneBot 收到消息', simulated: event.simulated,
@@ -1207,6 +1232,15 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
         recalled.add([selfId,roomKey,id].join('|'));
         if(recalled.size>3000)recalled.delete(recalled.values().next().value);
         sessions.recallGroup(roomKey,id,selfId);
+        const mediaRows = recentMedia.get(groupId);
+        if (mediaRows) {
+          const kept = mediaRows.filter(item => !(item.selfId === selfId && item.messageId === id));
+          if (kept.length) recentMedia.set(groupId, kept);
+          else recentMedia.delete(groupId);
+        }
+        for (const [k, row] of lastSenderMessage) {
+          if (row.groupId === groupId && row.messageId === id) lastSenderMessage.delete(k);
+        }
         for(let n=inbox.length-1;n>=0;n--)if(inbox[n].selfId===selfId&&inbox[n].roomKey===roomKey&&inbox[n].messageId===id)inbox.splice(n,1);
       }
       return;
@@ -1236,12 +1270,24 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
     const preprocessLimit = INBOX_LIMIT - reserve - (fast || !event.groupId ? 0 : DIRECTED_PREPROCESS_RESERVE);
     if (inboundCount >= preprocessLimit) return;
     const lane = fast ? event.roomKey + '/text' : event.roomKey;
+    const senderMediaKey = !incomplete(event) && event.groupId && !event.poke && event.senderId
+      ? `${event.selfId}:${event.groupId}:${event.senderId}` : '';
+    const waitPriorImage = fast && senderMediaKey && !event.replyToId && addressed()
+      ? pendingSenderImage.get(senderMediaKey) : null;
     inboundCount++;
     let release;
     const reset=new Promise(resolve=>{release=resolve;});
     const active={event,release};
     inboundActive.add(active);
     const work = (inboundLanes.get(lane) || Promise.resolve()).catch(() => {}).then(async () => {
+      if (waitPriorImage) {
+        let timer;
+        await Promise.race([
+          waitPriorImage.catch(() => {}),
+          reset,
+          new Promise(resolve => { timer = setTimeout(resolve, PRIOR_SENDER_IMAGE_WAIT_MS); timer.unref?.(); })
+        ]).finally(() => clearTimeout(timer));
+      }
       if (staleIngress(event)||!client.isCurrent(socket)) return;
       if (event.groupId && (!config.groupPolicies[event.groupId] || config.groupPolicies[event.groupId].mode === 'ignore')) return;
       if (!event.groupId && !maySend({roomType: 'private', id: event.senderId})) return;
@@ -1307,12 +1353,15 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       rememberInbound(event, deliver && reserveInboxSlot(event),sampled);
     });
     const current=Promise.race([work,reset]);
-    inboundLanes.set(lane, current);
-    return current.finally(() => {
+    const settled = current.finally(() => {
       inboundActive.delete(active);
       inboundCount--;
       if (inboundLanes.get(lane) === current) inboundLanes.delete(lane);
+      if (senderMediaKey && pendingSenderImage.get(senderMediaKey) === settled) pendingSenderImage.delete(senderMediaKey);
     });
+    inboundLanes.set(lane, current);
+    if (!fast && senderMediaKey && segments.some(isImage)) pendingSenderImage.set(senderMediaKey, settled);
+    return settled;
   }
 
   function sandbox(input) {
@@ -1956,7 +2005,10 @@ function createWorker({home = os.homedir(), dataDir = process.env.QQ_BRIDGE_DATA
       sessions.clear(roomKey);
       audio.clearRoom(roomKey);
       const room = roomOf(roomKey);
-      if (room.roomType === 'group') recentMedia.delete(room.id);
+      if (room.roomType === 'group') {
+        recentMedia.delete(room.id);
+        for (const [k, row] of lastSenderMessage) if (row.groupId === room.id) lastSenderMessage.delete(k);
+      }
       changed();
       return {cleared: true};
     },

@@ -2204,6 +2204,45 @@ test('a stored reply ID supplies the Worker-resolved image without falling back 
   assert.doesNotMatch(request.context,/multimedia\.nt\.qq\.com/u);
 });
 
+test('directed group mention attaches the sender immediately preceding image without leaking across senders, groups or expired turns', async () => {
+  const {data,groupId,push}=await groupMediaFixture();
+  const mine='https://multimedia.nt.qq.com/mobile-photo?sig=secret';
+  const otherSender='https://multimedia.nt.qq.com/other-sender';
+  const otherGroup='https://multimedia.nt.qq.com/other-group';
+  const stale='https://multimedia.nt.qq.com/stale-photo';
+  for (const [u,tag] of [[mine,'mine'],[otherSender,'other'],[otherGroup,'foreign'],[stale,'stale']]) {
+    data.imageResults.set(u,{name:tag+'.png',base64:Buffer.from(tag).toString('base64')});
+  }
+  data.recentRefs.push(
+    {groupId:'1102',senderId:'1401',messageId:'m-foreign',timestamp:data.now-1000,images:[otherGroup]},
+    {groupId,senderId:'1402',messageId:'m-other',timestamp:data.now-1500,images:[otherSender]},
+    {groupId,senderId:'1401',messageId:'m-mine',timestamp:data.now-3000,images:[mine]},
+    {groupId,senderId:'1401',messageId:'m-stale',timestamp:data.now-125000,images:[stale]}
+  );
+  const {request,context}=await push({text:'这几道题选啥',timestamp:data.now,priorSenderImageId:'m-mine'});
+  assert.deepEqual(data.node('image/fetch').map(row=>row.url),[mine]);
+  assert.deepEqual(request.attachments.map(row=>Buffer.from(row.base64,'base64').toString()),['mine']);
+  assert.deepEqual(context.imageEvidence,[{source:'当前发言人紧邻发送的图片',attachment:1}]);
+  assert.doesNotMatch(request.context,/multimedia\.nt\.qq\.com|sig=secret/u);
+  data.finish('run-1','NO_REPLY');
+
+  const second=await groupMediaFixture();
+  second.data.imageResults.set(otherSender,{name:'other.png',base64:'b3RoZXI='});
+  second.data.recentRefs.push({groupId,senderId:'1402',messageId:'m-other',timestamp:second.data.now-1000,images:[otherSender]});
+  const mismatch=await second.push({text:'选啥',timestamp:second.data.now,priorSenderImageId:'m-other'});
+  assert.equal(mismatch.request.attachments,undefined);
+  assert.deepEqual(mismatch.context.imageEvidence,[]);
+  assert.equal(second.data.node('image/fetch').length,0);
+
+  const expired=await groupMediaFixture();
+  expired.data.imageResults.set(stale,{name:'stale.png',base64:'c3RhbGU='});
+  expired.data.recentRefs.push({groupId,senderId:'1401',messageId:'m-stale',timestamp:expired.data.now-125000,images:[stale]});
+  const expiredTurn=await expired.push({text:'选啥',timestamp:expired.data.now,priorSenderImageId:'m-stale'});
+  assert.equal(expiredTurn.request.attachments,undefined);
+  assert.deepEqual(expiredTurn.context.imageEvidence,[]);
+  assert.equal(expired.data.node('image/fetch').length,0);
+});
+
 test('smart chime uses text markers and declines without downloading unrelated images', async () => {
   const groupId='1101';
   const data=await fixture(v3({groupPolicies:{[groupId]:{mode:'smart'}},smartChimeBatchWindowMs:100}),{}, {...mockRuntime,selfId:'1301'});

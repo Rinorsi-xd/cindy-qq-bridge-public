@@ -2950,3 +2950,55 @@ test('Worker accepts only authentic OneBot addressing and samples ignored admiss
   assert.ok(rows.some(row=>row.policy.mode==='observe'&&row.policy.source==='at'&&row.policy.reason==='observe_only'));
   assert.doesNotMatch(JSON.stringify(rows),/遇到这个问题|合成群友|合成原消息/u);
 });
+
+test('worker links a sender immediately preceding group image to a follow-up mention across lanes, respects recall and resets afterward', async t => {
+  const nowSec = Math.floor(Date.now() / 1000);
+  let mock;
+  mock = await mockOneBot(t, call => {
+    if (call.action !== 'get_image') return undefined;
+    setTimeout(() => mock.event({echo: call.echo, retcode: 0, data: {url: 'https://multimedia.nt.qq.com/' + call.params.file}}), 80);
+    return null;
+  });
+  const {worker} = fixture(t), m = worker.methods;
+  m.config({carrier: 'external', wsUrl: mock.url, allowMemberAt: true, groupPolicies: {123: {mode: 'mention'}}});
+  await until(async () => (await m.state()).runtime.loggedIn);
+  const sendGroup = (id, userId, message, time = nowSec) => mock.event({
+    post_type: 'message', message_type: 'group', self_id: 42, group_id: 123, user_id: userId, message_id: id, time,
+    sender: {nickname: '成员' + userId}, message
+  });
+
+  // Sender 2001 sends standalone image (async get_image), sender 2002 chats in between, then 2001 @mentions in the same second.
+  sendGroup(701, 2001, [{type: 'image', data: {file: 'mobile-shot.jpg'}}], nowSec);
+  sendGroup(702, 2002, [{type: 'text', data: {text: '路过说一句'}}], nowSec);
+  sendGroup(703, 2001, [{type: 'at', data: {qq: '42'}}, {type: 'text', data: {text: ' 这几道题选啥'}}], nowSec);
+  const [first] = await until(() => { const rows = m.inbox({}); return rows.length && rows; });
+  assert.equal(first.messageId, '703');
+  assert.equal(first.priorSenderImageId, '701');
+  const refs = m['media/recent_refs']({groupId: '123'}).messages;
+  assert.ok(refs.some(row => row.messageId === '701' && row.senderId === '2001' && row.images[0] === 'https://multimedia.nt.qq.com/mobile-shot.jpg'));
+
+  // Another sender @mentioning must not inherit 2001's image; 2001's next @mention must not reuse 701.
+  sendGroup(704, 2002, [{type: 'at', data: {qq: '42'}}, {type: 'text', data: {text: '帮我也看看'}}], nowSec + 1);
+  sendGroup(705, 2001, [{type: 'at', data: {qq: '42'}}, {type: 'text', data: {text: '明天吃啥'}}], nowSec + 2);
+  const followups = [];
+  await until(() => { followups.push(...m.inbox({})); return followups.length >= 2; });
+  assert.equal(followups.find(row => row.messageId === '704').priorSenderImageId, undefined);
+  assert.equal(followups.find(row => row.messageId === '705').priorSenderImageId, undefined);
+
+  // Recalled image must not attach to a subsequent @mention or stay in recent_refs.
+  sendGroup(706, 2001, [{type: 'image', data: {file: 'recalled.jpg', url: 'https://multimedia.nt.qq.com/recalled.jpg'}}], nowSec + 3);
+  await until(() => m['media/recent_refs']({groupId: '123'}).messages.some(row => row.messageId === '706'));
+  mock.event({post_type: 'notice', notice_type: 'group_recall', self_id: 42, group_id: 123, user_id: 2001, operator_id: 2001, message_id: 706});
+  sendGroup(707, 2001, [{type: 'at', data: {qq: '42'}}, {type: 'text', data: {text: '刚才撤回了'}}], nowSec + 4);
+  const [afterRecall] = await until(() => { const rows = m.inbox({}); return rows.length && rows; });
+  assert.equal(afterRecall.messageId, '707');
+  assert.equal(afterRecall.priorSenderImageId, undefined);
+  assert.equal(m['media/recent_refs']({groupId: '123'}).messages.some(row => row.messageId === '706'), false);
+
+  // Expired image (>120s) must not attach priorSenderImageId.
+  sendGroup(708, 2001, [{type: 'image', data: {file: 'stale.jpg', url: 'https://multimedia.nt.qq.com/stale.jpg'}}], nowSec - 130);
+  sendGroup(709, 2001, [{type: 'at', data: {qq: '42'}}, {type: 'text', data: {text: '太久前的图'}}], nowSec + 5);
+  const [expired] = await until(() => { const rows = m.inbox({}); return rows.length && rows; });
+  assert.equal(expired.messageId, '709');
+  assert.equal(expired.priorSenderImageId, undefined);
+});
