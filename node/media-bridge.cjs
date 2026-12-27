@@ -746,25 +746,54 @@ class MediaBridge {
     }catch{}finally{fs.rmSync(file,{force:true});}
   }
 
+  async chatImage(bytes, ext, limit) {
+    const decoder=this.ffmpeg===execute?await findFfmpegBinary():'ffmpeg';
+    if(!decoder)return;
+    const file=path.join(this.cacheFolder('chat-image'),randomUUID()+'.'+ext);
+    try{
+      atomicWrite(file,bytes);
+      for(const [side,quality] of [[1600,'4'],[1280,'6']]){
+        try{
+          const {stdout}=await this.ffmpeg(decoder,['-v','error','-nostdin','-max_alloc','67108864',
+            '-filter_threads','1','-threads','1','-protocol_whitelist','file,pipe','-i',file,'-an','-frames:v','1',
+            '-vf',`scale='min(${side},iw)':'min(${side},ih)':force_original_aspect_ratio=decrease`,
+            '-c:v','mjpeg','-q:v',quality,'-f','image2pipe','pipe:1'],
+            {timeout:2200,windowsHide:true,shell:false,maxBuffer:limit+65536,encoding:'buffer'});
+          if(Buffer.isBuffer(stdout)&&stdout.length<=limit&&imageExt(stdout)==='jpg')return stdout;
+        }catch{}
+      }
+    }catch{}finally{fs.rmSync(file,{force:true});}
+  }
+
   async fetchImage({url, maxBytes, persist, forChat}, {mediaResult = false} = {}) {
     if (typeof url !== 'string' || url.length > 4096) throw invalid('QQ 图片地址无效。');
     const limit = limitOf(maxBytes, IMAGE_LIMIT, IMAGE_LIMIT);
     if (!limit) throw invalid('图片大小限制必须大于零。');
     qqMediaUrl(url);
-    const bytes = await this.download(url, limit);
-    if (bytes.length > limit) throw invalid('QQ 图片超过大小限制。');
+    const chatShrink = forChat === true && !mediaResult && limit < IMAGE_LIMIT;
+    const bytes = await this.download(url, chatShrink ? IMAGE_LIMIT : limit);
     const ext = imageExt(bytes);
     if (!ext) throw invalid('图片格式不受支持。');
     const cached = persist === true ? {localPath: this.persistMedia(bytes, ext)} : {};
     if(forChat===true&&ext==='gif'&&!mediaResult){
       const preview=await this.chatGif(bytes);
-      return {...this.startTransfer(preview||bytes),name:preview?'qq-image.png':'qq-image.gif',...cached,
-        animation:preview?'four_sample_grid':'original_gif'};
+      const out = preview && preview.length <= limit ? preview : bytes;
+      if (out.length > limit) throw invalid('QQ 图片超过大小限制。');
+      return {...this.startTransfer(out),name:out===preview?'qq-image.png':'qq-image.gif',...cached,
+        animation:out===preview?'four_sample_grid':'original_gif'};
     }
-    const transfer = this.startTransfer(bytes);
-    if (!mediaResult) return {...transfer, name: `qq-image.${ext}`, ...cached};
+    let out = bytes, outExt = ext;
+    if (out.length > limit) {
+      if (chatShrink) {
+        const shrunk = await this.chatImage(bytes, ext, limit);
+        if (shrunk && shrunk.length <= limit) { out = shrunk; outExt = 'jpg'; }
+      }
+      if (out.length > limit) throw invalid('QQ 图片超过大小限制。');
+    }
+    const transfer = this.startTransfer(out);
+    if (!mediaResult) return {...transfer, name: `qq-image.${outExt}`, ...cached};
     const {base64: imageBase64, transferId} = transfer;
-    return {imageBase64, chunks: Math.ceil(bytes.length / CHUNK_BYTES), mime: MIME[ext], bytes: bytes.length,
+    return {imageBase64, chunks: Math.ceil(out.length / CHUNK_BYTES), mime: MIME[outExt], bytes: out.length,
       ...(transferId ? {transferId} : {}), ...cached};
   }
 
