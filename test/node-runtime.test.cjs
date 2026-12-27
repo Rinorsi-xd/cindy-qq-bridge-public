@@ -2950,3 +2950,40 @@ test('Worker accepts only authentic OneBot addressing and samples ignored admiss
   assert.ok(rows.some(row=>row.policy.mode==='observe'&&row.policy.source==='at'&&row.policy.reason==='observe_only'));
   assert.doesNotMatch(JSON.stringify(rows),/遇到这个问题|合成群友|合成原消息/u);
 });
+
+test('fetchImage compresses oversized chat images under maxBytes while keeping strict limits otherwise', async t => {
+  const bigPng = Buffer.concat([PNG, Buffer.alloc(1024)]);
+  const bigGif = Buffer.concat([Buffer.from('GIF89a'), Buffer.alloc(1024)]);
+  const smallJpg = Buffer.from('ffd8ffe000104a46494600010100000100010000ffd9', 'hex');
+  const pngUrl = 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=big-shot';
+  const gifUrl = 'https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=big-gif';
+  let ffmpegCalls = 0, failFfmpeg = false;
+  const {worker} = fixture(t, {
+    download: async (target, limit) => {
+      const bytes = target === gifUrl ? bigGif : bigPng;
+      if (bytes.length > limit) throw Object.assign(Error('QQ 图片超过大小限制。'), {code: 'INVALID'});
+      return bytes;
+    },
+    ffmpeg: async (_bin, args) => {
+      ffmpegCalls++;
+      if (failFfmpeg) throw Error('ffmpeg unavailable');
+      return {stdout: args.includes('gif') ? PNG : smallJpg};
+    }
+  });
+  await assert.rejects(worker.methods['image/fetch']({url: pngUrl, maxBytes: 512}), /超过大小限制/);
+  assert.equal(ffmpegCalls, 0);
+
+  const shrunk = await worker.methods['image/fetch']({url: pngUrl, maxBytes: 512, forChat: true});
+  assert.equal(ffmpegCalls, 1);
+  assert.equal(shrunk.name, 'qq-image.jpg');
+  assert.equal(shrunk.base64, smallJpg.toString('base64'));
+
+  const gifGrid = await worker.methods['image/fetch']({url: gifUrl, maxBytes: 512, forChat: true});
+  assert.equal(gifGrid.name, 'qq-image.png');
+  assert.equal(gifGrid.animation, 'four_sample_grid');
+  assert.equal(gifGrid.base64, PNG.toString('base64'));
+
+  failFfmpeg = true;
+  await assert.rejects(worker.methods['image/fetch']({url: pngUrl, maxBytes: 512, forChat: true}), /超过大小限制/);
+  await assert.rejects(worker.methods['image/fetch']({url: gifUrl, maxBytes: 512, forChat: true}), /超过大小限制/);
+});
